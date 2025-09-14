@@ -4,12 +4,16 @@ import os
 import random
 import string
 import time
-import logging
+import requests, logging
 import psutil
 import gc
+import requests, logging
 
 # Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+#logging.basicConfig(level=logging.ERROR)
+logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
+
+log = logging.getLogger("json2video")
 
 def compress_video(input_path, output_path):
     command = [
@@ -74,4 +78,15 @@ def send_webhook(webhook_url: str, video_url: str) -> bool:
         
     except requests.exceptions.RequestException as e:
         logging.error(f"Error sending webhook: {str(e)}")
+        return False
+
+def send_webhook_json(endpoint: str, payload: dict, timeout_s: int = 8) -> bool:
+    try:
+        headers = {"Content-Type": "application/json"}
+        resp = requests.post(endpoint, json=payload, headers=headers, timeout=timeout_s)
+        txt = (resp.text or "")[:200].replace("\n", " ")
+        log.info(f"Webhook resp {resp.status_code} from {endpoint}: {txt}")
+        return 200 <= resp.status_code < 300
+    except Exception as e:
+        log.error(f"Webhook POST error ({endpoint}): {e}")
         return False

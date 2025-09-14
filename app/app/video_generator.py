@@ -4,32 +4,30 @@ import uuid
 import requests
 import tempfile
 from io import BytesIO
+from PIL import Image, ImageSequence, ImageDraw, ImageFont
+import os
+import logging
+import math
+from time import time as current_time
+from datetime import timedelta, datetime
+from concurrent.futures import ThreadPoolExecutor
+from typing import List, Dict, Optional
 
-import numpy as np
-from PIL import Image, ImageSequence
-from moviepy.editor import (
+# Consolidate and fix moviepy imports (do not import change_settings)
+from moviepy import (
     VideoFileClip,
     ImageClip,
     AudioFileClip,
     TextClip,
     CompositeVideoClip,
     CompositeAudioClip,
-    ImageSequenceClip,
-    concatenate_videoclips
+    concatenate_videoclips,
+    vfx,
+    afx,
 )
 from moviepy.video.io.ImageSequenceClip import ImageSequenceClip
-import ffmpy
-import io
-import math  # Added for ceiling function
-import logging  # Added for improved logging
-import imageio
 from moviepy.video.VideoClip import VideoClip
-import stat
-import gc
-import psutil
-import multiprocessing
-from PIL import Image, ImageDraw, ImageFont
-from moviepy.config import change_settings
+
 from bs4 import BeautifulSoup
 import re
 import imghdr  # Import to check image type
@@ -58,6 +56,7 @@ import shutil
 import requests
 
 # Configure logging at the beginning of your script
+#logging.basicConfig(level=logging.ERROR)
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # Add the ImageMagick configuration after imports
@@ -945,27 +944,71 @@ def apply_animations(clip, element, duration, video_width, video_height):
 
 def upload_video(file_path):
     """
-    Uploads video to 0x0.st and returns the URL.
+    Tenta enviar p/ 0x0.st com UAs alternados; se falhar, tenta oshi.at e catbox.moe.
+    Retorna URL pública ou None.
     """
     try:
         logging.info(f"Starting video upload from path: {file_path}")
-        logging.info(f"File size: {os.path.getsize(file_path) / (1024*1024):.2f} MB")
-        
-        with open(file_path, 'rb') as file:
-            logging.info("Uploading to 0x0.st...")
-            response = requests.post('https://0x0.st', files={'file': file})
-            
-            logging.info(f"Upload response status: {response.status_code}")
-            if response.status_code == 200:
-                url = response.text.strip()
-                logging.info(f"Upload successful. URL: {url}")
-                return url
-            else:
-                logging.error(f"Upload failed. Response: {response.text}")
-                return None
+        size_mb = os.path.getsize(file_path) / (1024*1024)
+        logging.info(f"File size: {size_mb:.2f} MB")
+    except Exception:
+        pass
+
+    # 1) 0x0.st com rotação de UAs
+    uas = [
+        "curl/8.10.1",
+        "Wget/1.21.4",
+        "Mozilla/5.0"
+    ]
+    for ua in uas:
+        try:
+            with open(file_path, "rb") as fh:
+                resp = requests.post("https://0x0.st", files={"file": fh}, headers={"User-Agent": ua}, timeout=60)
+                logging.info(f"0x0.st ({ua}) status: {resp.status_code}")
+                if resp.status_code == 200:
+                    url = (resp.text or "").strip()
+                    logging.info(f"0x0.st URL: {url}")
+                    if url.startswith("http"):         
+                        return url
+                logging.warning(f"0x0.st failed: {resp.status_code} - {(resp.text or '')[:160]}")
+        except Exception as e:
+            logging.warning(f"0x0.st error with UA {ua}: {e}")
+
+    # 2) oshi.at (PUT simples)
+    try:
+        import uuid as _uuid
+        name = os.path.basename(file_path) or f"{_uuid.uuid4().hex}.mp4"
+        with open(file_path, "rb") as fh:
+            resp = requests.put(f"https://oshi.at/{name}", data=fh, timeout=120)
+        logging.info(f"oshi.at status: {resp.status_code}")
+        if resp.status_code in (200, 201) and "https://oshi.at/" in resp.text:
+            # A resposta do oshi.at costuma conter a URL na própria string
+            for token in resp.text.split():
+                if token.startswith("https://oshi.at/"):
+                    return token.strip()
     except Exception as e:
-        logging.error(f"Upload error: {str(e)}", exc_info=True)
-        return None
+        logging.warning(f"oshi.at upload error: {e}")
+
+    # 3) catbox.moe (API anônima)
+    try:
+        with open(file_path, "rb") as fh:
+            resp = requests.post(
+                "https://catbox.moe/user/api.php",
+                data={"reqtype": "fileupload"},
+                files={"fileToUpload": (os.path.basename(file_path), fh, "video/mp4")},
+                timeout=120
+            )
+        logging.info(f"catbox.moe status: {resp.status_code}")
+        if resp.status_code == 200 and resp.text.startswith("https://"):
+            return resp.text.strip()
+        else:
+            logging.warning(f"catbox.moe upload failed: {resp.status_code} - {resp.text[:160]}")
+    except Exception as e:
+        logging.warning(f"catbox.moe upload error: {e}")
+
+    logging.error("All upload methods failed.")
+    return None
+
 
 
 
@@ -1782,7 +1825,12 @@ def generate_video(json_data, job_id):
             raise ValueError("No valid scenes to process.")
 
         if audio_mix:
-            filter_complex.append(f"{''.join(audio_mix)}amix=inputs={len(audio_mix)}:normalize=0[mixed_audio]")
+            # Older ffmpeg builds may not support `normalize`. Use duration=longest
+            # and scale the mixed output by 1/inputs to avoid clipping.
+            n_inputs = len(audio_mix)
+            vol = f"{1.0 / n_inputs:.6f}"
+            amix_fragment = f"{''.join(audio_mix)}amix=inputs={n_inputs}:duration=longest[mixed_audio];[mixed_audio]volume={vol}[mixed_audio]"
+            filter_complex.append(amix_fragment)
 
         video_filename = f"{job_id}_output_video.mp4"
         output_path = os.path.join("/tmp", video_filename)
@@ -1814,7 +1862,39 @@ def generate_video(json_data, job_id):
             return None
 
         logging.info(f"Video generated successfully at {output_path}")
-        return output_path
+        
+        # Upload generated video (if upload fails, fall back to local path)
+        public_url = None
+        try:
+            public_url = upload_video(output_path)
+            if not public_url:
+                logging.warning("upload_video returned no URL, falling back to local path")
+        except Exception as e:
+            logging.error(f"Upload step failed: {e}", exc_info=True)
+        
+        if not public_url:
+            # Expose local file path as fallback (consumer must be able to fetch it)
+            public_url = f"file://{output_path}"
+        
+        # Call webhook destinations defined in input JSON exports
+        try:
+            exports = json_data.get("exports", []) if isinstance(json_data, dict) else []
+            for export in exports:
+                for dest in export.get("destinations", []) if isinstance(export, dict) else []:
+                    if dest.get("type") == "webhook" and dest.get("endpoint"):
+                        endpoint = dest.get("endpoint")
+                        content_type = dest.get("content-type", "application/json")
+                        headers = {"Content-Type": content_type}
+                        payload = {"job_id": job_id, "url": public_url}
+                        try:
+                            resp = requests.post(endpoint, json=payload, headers=headers, timeout=30)
+                            logging.info(f"Webhook POST to {endpoint} -> status {resp.status_code}")
+                        except Exception as e:
+                            logging.error(f"Failed to POST webhook to {endpoint}: {e}", exc_info=True)
+        except Exception as e:
+            logging.error(f"Error processing exports/webhooks: {e}", exc_info=True)
+
+        return public_url
 
     except Exception as e:
         logging.error(f"Error during video generation: {e}", exc_info=True)
